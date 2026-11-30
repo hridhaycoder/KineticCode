@@ -299,8 +299,8 @@ def call_tools(state: MessagesState):
 def should_continue(state: MessagesState):
     last = state["messages"][-1]
     if last.tool_calls:
-        return "call_tools"               # the model asked for a tool: run it
-    return END                            # no tool request: we're done
+        return "call_tools"
+    return END                            
 
 
 
