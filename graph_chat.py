@@ -14,6 +14,7 @@ import uuid
 import subprocess
 from openai import OpenAI # type: ignore
 import requests
+import time
 
 
 
@@ -43,7 +44,7 @@ model = ChatOpenRouter(
     max_tokens=600
 )
 headers = {
-    "Authorization": api_key,
+    "Authorization": "Bearer "+api_key,
     "Content-Type": "application/json",
 }
 
@@ -280,15 +281,61 @@ def shell_functions(command: str) -> str:
         output = output[:MAX_SHELL_OUTPUT_CHARS] + f"\n... [cut off after {MAX_SHELL_OUTPUT_CHARS} characters]"
     return f"Exit code: {result.returncode}\n{output or '(no output)'}"
 
-web_search = {
-    "type": "openrouter:web_search",
-    "parameters": {"max_results": 3, "max_uses": 2},
-}
-date_time = {"type": "openrouter:datetime"}
-server_tools = [web_search, date_time]
+@tool
 
-tools = [list_files, read_file, search_files, create_file, edit_file,shell_functions]
-SAFE_TOOLS = {"list_files", "read_file", "search_files"}   # everything else asks first
+def web_search(query:str, num:int, chars:int):
+    """This is a web search tool for you to use, please try to keep the repsonses small so the 
+    limit is not reached and use this when only absolutely necessary or stated by the user 
+    explicitly.
+    
+    Args:
+        query: what you want to search,
+        num: the number of responses you want,
+        chars: the maximum number of characters
+    """
+    try:
+        payload = {
+            "query": query,
+            "numResults": num,
+            "contents": {"text":{"maxCharacters":chars}},
+        }
+
+        response = requests.post(
+            "https://ai.hackclub.com/proxy/v1/exa/search",
+            headers=headers,
+            json=payload,
+        )
+
+        results = []
+        for result in response.json()["results"]:
+            results.append({"title":result["title"], "url":result["url"], "text":result["text"]})
+
+        return results
+        
+    except Exception as e:
+        status_code = getattr(e,"status_code",None) or getattr(
+            getattr(e, "reponse", None), "status_code", None
+        )
+        error_msg = str(e)
+
+        if status_code == 429 or "429" in error_msg:
+            print("Rate limit hit (429). Wait and try again")
+            time.sleep(2)
+        elif status_code == 401 or "401" in error_msg:
+            print("Invalid API key (401), check if you inputted your api key or your credentials")
+        elif status_code == 402 or "402" in error_msg:
+            print("Out of tokens/Budget exceeded")
+        else:
+            raise
+
+
+
+
+date_time = {"type": "openrouter:datetime"}
+server_tools = [date_time]
+
+tools = [list_files, read_file, search_files, create_file, edit_file,shell_functions, web_search]
+SAFE_TOOLS = {"list_files", "read_file", "search_files"}  
 tools_by_name = {t.name: t for t in tools}
 
 function_tools = [convert_to_openai_tool(t) for t in tools]         
@@ -318,7 +365,6 @@ def call_model(state: MessagesState):
 
 
 def describe_call(call):
-    # Shell commands are shown in full, so nothing can hide after a cutoff
     if call["name"] == "shell_functions":
         return f"  shell_functions: {call['args'].get('command', '')}"
     return f"  {call['name']} {str(call['args'])[:300]}"
@@ -327,8 +373,6 @@ def describe_call(call):
 def call_tools(state: MessagesState):
     last = state["messages"][-1]
     results = []
-
-    # Ask once if ANY request in this batch is not on the safe list
     if any(call["name"] not in SAFE_TOOLS for call in last.tool_calls):
         summary = "\n".join(describe_call(call) for call in last.tool_calls)
         approved = interrupt(f"The agent wants to run:\n{summary}\nAllow?")
@@ -374,6 +418,63 @@ graph = builder.compile(checkpointer=InMemorySaver())
 thread_id = str(uuid.uuid4()) 
 
 
+def chunk_text(content) -> str:
+    """Pull the plain text out of a message's content (a string or a list of blocks)."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for block in content:
+            if isinstance(block, str):
+                parts.append(block)
+            elif isinstance(block, dict) and block.get("type") == "text":
+                parts.append(block.get("text", ""))
+        return "".join(parts)
+    return ""
+
+
+def run_turn(first_input, config):
+    """Stream one turn. If the graph pauses for approval, ask, then stream again."""
+    next_input = first_input
+    while next_input is not None:
+        question = None     # set when the graph pauses and needs an answer
+        streamed = False    # did we print any text for the current model reply?
+
+        for mode, data in graph.stream(next_input, config, stream_mode=["messages", "updates"]):
+            if mode == "messages":
+                chunk, metadata = data
+                if metadata.get("langgraph_node") != "call_model":
+                    continue
+                text = chunk_text(chunk.content)
+                if text:
+                    print(text, end="", flush=True)
+                    streamed = True
+
+            elif mode == "updates":
+                if "__interrupt__" in data:
+                    question = data["__interrupt__"][0].value
+                elif "call_model" in data:
+                    # The model's reply is finished.
+                    # Fallback: if no text was streamed, print the finished reply now.
+                    if not streamed:
+                        reply = data["call_model"]["messages"][-1]
+                        text = chunk_text(reply.content)
+                        if text:
+                            print(text, end="", flush=True)
+                            streamed = True
+                    if streamed:
+                        print()
+                    streamed = False
+
+        if question is None:
+            next_input = None   # finished with no pause
+        else:
+            print("\n" + question)
+            answer = input("[y/n] ").strip().lower()
+            decision = "yes" if answer == "y" else "no"
+            next_input = Command(resume=decision)
+
+
 client = OpenAI(
     api_key=api_key,
     base_url=url,
@@ -394,7 +495,7 @@ while msg != "bye":
         if msg.strip().lower() == "bye":
             break
         if msg.strip().lower() == "models":
-            for i in range(25):
+            for i in range(20):
                 m = models[i]
                 base_name = m.id
                 parsed_name = base_name[base_name.find("/")+1:len(base_name)]
@@ -403,17 +504,10 @@ while msg != "bye":
     
         config = {"configurable": {"thread_id": thread_id}, "recursion_limit": 40}
 
-        result = graph.invoke({"messages": [{"role": "user", "content": msg}]}, config)
-
-        while "__interrupt__" in result:
-            question = result["__interrupt__"][0].value
-            print("\n" + question)
-            answer = input("[y/n] ").strip().lower()
-            decision = "yes" if answer == "y" else "no"
-            result = graph.invoke(Command(resume=decision), config)
+        run_turn({"messages": [{"role": "user", "content": msg}]}, config)
 
     except GraphRecursionError:
-        print("Agent stopped: too many steps in one turn. Starting a fresh conversation.")
+        print("Agent stopped: too many steps in one turn. Starting a fresh conversation. \n")
         thread_id = str(uuid.uuid4())
         continue
     except Exception as e:
@@ -424,5 +518,3 @@ while msg != "bye":
     except KeyboardInterrupt:
         print("\n Stopped")
         break
-
-    print(result["messages"][-1].content)
