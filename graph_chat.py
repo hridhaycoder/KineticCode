@@ -323,8 +323,10 @@ def web_search(query:str, num:int, chars:int):
             time.sleep(2)
         elif status_code == 401 or "401" in error_msg:
             print("Invalid API key (401), check if you inputted your api key or your credentials")
+            time.sleep(2)
         elif status_code == 402 or "402" in error_msg:
             print("Out of tokens/Budget exceeded")
+            time.sleep(2)
         else:
             raise
 
